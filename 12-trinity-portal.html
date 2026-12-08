@@ -1751,6 +1751,7 @@
             // (only the brands actually in the cart). Orders are sent no-cors, so
             // the server can't refuse them -- this check is the gate. It FAILS
             // OPEN: if the check errors or times out, the order goes through.
+            const PORTAL_VERSION = '2026-12-08-credit';   // must match PORTAL_VERSION in OrderPortal.gs; bump both on every change
             const TERMS_API = 'https://script.google.com/macros/s/AKfycbzDd7vl7w1hbnzsgbaat7Tch5GK0wMrB7FZwsV3niJiibB8smiHbn78qv6HOBEqyiQ07g/exec';
             const TERMS_STAFF_DEVICE_KEY = 'trinityStaffDevice';
 
@@ -1816,6 +1817,44 @@
                 if (!csvLoaded || (accountName === accountCode && accountCode !== 'ADMIN001')) {
                     window.alert('⚠️ Account information is still loading. Please wait a moment and try again.');
                     return;
+                }
+
+                // CREDIT HOLD: ask the backend, fresh, whether this account carries more than the
+                // limit in invoices 30+ days past due. Clients are stopped; an admin gets a confirm
+                // box. LCBO is exempt. If the check can't be reached the order IS held (fails closed).
+                // The same call tells us if this page is out of date.
+                let creditOverride = false;
+                if (!isLCBO) {
+                    let credit = null;
+                    try {
+                        const cr = await fetch(TERMS_API + '?action=getCreditStatus&accountName=' + encodeURIComponent(accountName));
+                        credit = await cr.json();
+                    } catch (creditErr) {
+                        console.warn('Credit check unavailable:', creditErr);
+                    }
+                    if (credit && credit.version && credit.version !== PORTAL_VERSION) {
+                        window.alert('🔄 The order portal has been updated. The page will now reload. Please re-enter your order.');
+                        window.location.reload();
+                        return;
+                    }
+                    if (!credit || credit.error) {
+                        if (isAdmin) {
+                            if (!window.confirm('⚠️ Could not check ' + accountName + "'s account balance right now.\n\nPlace this order anyway?")) return;
+                            creditOverride = true;
+                        } else {
+                            window.alert('⚠️ We could not verify your account right now, so the order was not placed.\n\nPlease try again in a minute, or contact conway@spiritofyork.com.');
+                            return;
+                        }
+                    } else if (credit.blocked) {
+                        const amt = '$' + Number(credit.overdueTotal).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                        if (isAdmin) {
+                            if (!window.confirm('⚠️ CREDIT HOLD: ' + accountName + ' has ' + amt + ' in invoices ' + credit.days + '+ days past due (limit $' + Number(credit.limit).toLocaleString('en-CA') + ').\n\nPlace this order anyway?')) return;
+                            creditOverride = true;
+                        } else {
+                            window.alert('⚠️ We cannot place this order right now.\n\nYour account has ' + amt + ' in invoices more than ' + credit.days + ' days past due. New orders are on hold until the balance is settled.\n\nPlease contact conway@spiritofyork.com.');
+                            return;
+                        }
+                    }
                 }
 
                 const finalDeliveryDate = customDeliveryDate || deliveryDate;
@@ -1948,6 +1987,7 @@
                     lcboStoreNumber: isLCBO ? lcboStoreNumber : null,
                     lcboStoreAddress: isLCBO ? lcboStoreAddress : null,
                     confirmEmail: (confirmTouchedRef.current && confirmEmail) ? confirmEmail.trim() : '',
+                    creditOverride: creditOverride,
                     deliveryFee: deliveryFee,
                     deliveryFeeWithHst: deliveryFeeWithHst,
                     deliveryZone: deliveryZone
@@ -2118,6 +2158,22 @@
                 })();
                 return () => { cancelled = true; };
             }, [csvLoaded, accountCode, accountName, accountLicense]);
+
+            // OUT-OF-DATE TAB: when a tab/phone page comes back into view with an empty cart, ask the
+            // backend for the current portal version and reload if this page is older. A page with
+            // items in the cart is left alone and checked again at submit.
+            useEffect(() => {
+                const check = async () => {
+                    if (document.visibilityState !== 'visible' || cart.length > 0) return;
+                    try {
+                        const r = await fetch(TERMS_API + '?action=getPortalVersion');
+                        const v = await r.json();
+                        if (v && v.version && v.version !== PORTAL_VERSION) window.location.reload();
+                    } catch (e) {}
+                };
+                document.addEventListener('visibilitychange', check);
+                return () => document.removeEventListener('visibilitychange', check);
+            }, [cart.length]);
 
             const dismissCardExpiry = () => {
                 try { window.sessionStorage.setItem('cardExpirySeen_' + accountCode, '1'); } catch (e) {}
